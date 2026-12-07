@@ -1,0 +1,61 @@
+{
+  "manifestVersion": 2,
+  "id": "paced-usage",
+  "name": "Paced Usage",
+  "version": "0.1.0",
+  "description": "Track remaining 5-hour and weekly quota for Codex, Claude, and Antigravity in one sidebar panel, with even-pace ticks and pooled capacity across Claude accounts.",
+  "author": {
+    "name": "Moiz Imran",
+    "url": "https://github.com/moiz-imran"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/moiz-imran/paced-usage",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Paced Usage in Orca showing example pace bars beside the sidebar panel with Codex, pooled Claude accounts, and Antigravity model groups"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-panel.png",
+      "caption": "Codex, pooled multi-account Claude, and Antigravity model groups with even-pace ticks and reset timers",
+      "alt": "The Paced Usage sidebar panel in dark mode showing Codex, two Claude accounts with pooled remaining quota, and Antigravity model groups"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      { "id": "usage", "title": "Paced Usage", "icon": "gauge", "entry": "src/usage-panel.ts", "ui": "html" }
+    ],
+    "commands": [
+      { "id": "refresh-usage", "title": "Paced Usage: show and refresh" }
+    ],
+    "settings": [
+      {
+        "key": "refreshIntervalMinutes",
+        "title": "Refresh interval",
+        "description": "How often to poll Claude, Codex, and Antigravity usage in the background.",
+        "type": "integer",
+        "default": 5,
+        "enum": [0, 2, 5, 10, 15, 30],
+        "enumLabels": [
+          "Manual only",
+          "Every 2 minutes",
+          "Every 5 minutes",
+          "Every 10 minutes",
+          "Every 15 minutes",
+          "Every 30 minutes"
+        ]
+      }
+    ]
+  }
+}
