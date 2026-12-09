@@ -17,6 +17,9 @@ const ORCA_CLI = process.env.ORCA_CLI_COMMAND || '/Applications/Orca.app/Content
 export const keychainService = (home: string | null) =>
   home ? `Claude Code-credentials-${createHash('sha256').update(home.normalize('NFC')).digest('hex').slice(0, 8)}` : 'Claude Code-credentials'
 
+// Orca's storage accepts strict JSON only, so drop `undefined` fields before writing.
+const toJson = <T>(v: T): T => JSON.parse(JSON.stringify(v))
+
 const run = (cmd: string, args: string[], timeout = 10000) =>
   new Promise<string>((res, rej) => execFile(cmd, args, { timeout }, (e, out) => (e ? rej(e) : res(out))))
 
@@ -171,6 +174,47 @@ export function parseOrcaAntigravity(rl?: OrcaAntigravityRateLimits | null): Row
   return [{ id: 'antigravity', label: 'Antigravity', usage: { fiveHour, sevenDay } }]
 }
 
+type OrcaClaudeRateLimits = {
+  status?: string
+  session?: OrcaRateLimitWindow | null
+  weekly?: OrcaRateLimitWindow | null
+  updatedAt?: number
+  usageMetadata?: { authProvenance?: string; readingAccount?: { accountId?: string | null } | null }
+}
+type OrcaRateLimits = {
+  claude?: OrcaClaudeRateLimits | null
+  inactiveClaudeAccounts?: { accountId?: string; rateLimits?: OrcaClaudeRateLimits | null }[]
+  antigravity?: OrcaAntigravityRateLimits | null
+}
+
+// Orca names the system sign-in `claude-system-default`. This plugin names it `system`.
+const ORCA_SYSTEM_ACCOUNT = 'claude-system-default'
+
+/**
+ * Orca's own usage for one Claude account, or null when Orca has none.
+ * Orca refreshes tokens, so this covers accounts whose stored token has expired.
+ */
+export function parseOrcaClaudeUsage(rl: OrcaRateLimits | null | undefined, accountId: string): Usage | null {
+  const orcaId = accountId === 'system' ? ORCA_SYSTEM_ACCOUNT : accountId
+  const active = rl?.claude
+  const meta = active?.usageMetadata
+  const activeId = meta?.readingAccount?.accountId ?? (meta?.authProvenance === 'system' ? ORCA_SYSTEM_ACCOUNT : null)
+  const limits =
+    activeId === orcaId ? active : rl?.inactiveClaudeAccounts?.find((a) => a.accountId === orcaId)?.rateLimits
+  if (limits?.status !== 'ok') return null
+  const fiveHour = orcaWindow(limits.session)
+  const sevenDay = orcaWindow(limits.weekly)
+  return fiveHour || sevenDay ? { fiveHour, sevenDay } : null
+}
+
+const loadOrcaRateLimits = async (): Promise<OrcaRateLimits | null> => {
+  try {
+    return JSON.parse(await run(ORCA_CLI, ['account', 'list', '--json'], 15000))?.result?.rateLimits ?? null
+  } catch {
+    return null
+  }
+}
+
 async function resolveAgyCli(): Promise<string> {
   if (process.env.AGY_CLI_COMMAND) return process.env.AGY_CLI_COMMAND
   const localBin = join(homedir(), '.local', 'bin', 'agy')
@@ -182,7 +226,7 @@ async function resolveAgyCli(): Promise<string> {
   }
 }
 
-async function fetchAntigravityUsage(): Promise<Row[] | 'sign-in' | 'error'> {
+async function fetchAntigravityUsage(orcaRateLimits: () => Promise<OrcaRateLimits | null>): Promise<Row[] | 'sign-in' | 'error'> {
   try {
     const agy = await resolveAgyCli()
     const out = await run(agy, ['usage', '--json'], 15000)
@@ -191,13 +235,8 @@ async function fetchAntigravityUsage(): Promise<Row[] | 'sign-in' | 'error'> {
   } catch {
     // Fall back to Orca's cached Antigravity rate limits below.
   }
-  try {
-    const out = await run(ORCA_CLI, ['account', 'list', '--json'], 15000)
-    const rl = JSON.parse(out)?.result?.rateLimits?.antigravity as OrcaAntigravityRateLimits | undefined
-    return parseOrcaAntigravity(rl)
-  } catch {
-    return 'error'
-  }
+  const rl = await orcaRateLimits()
+  return rl ? parseOrcaAntigravity(rl.antigravity) : 'error'
 }
 
 async function loadAccounts(): Promise<Account[]> {
@@ -245,7 +284,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const refreshAccounts = async () => {
     try {
       accounts = await loadAccounts()
-      await orca.storage.set('accounts', accounts)
+      await orca.storage.set('accounts', toJson(accounts))
     } catch (e) {
       orca.log(`could not list accounts with ${ORCA_CLI}: ${e}`)
     }
@@ -263,18 +302,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       const lastGood = ((lastGoodRaw as Record<string, Usage> | null) ?? {})
       const prevSnapshot = prevSnapshotRaw as Snapshot | null
       let stale = false
+      // Read Orca's rate limits at most once per poll, and only when a fallback needs them.
+      let orcaPromise: Promise<OrcaRateLimits | null> | undefined
+      const orcaRateLimits = () => (orcaPromise ??= loadOrcaRateLimits())
 
       const [claudeRows, codexRaw, agyRaw] = await Promise.all([
         Promise.all(
           accounts.map(async (a) => {
             let usage = await fetchClaudeUsage(a.home)
+            if (typeof usage === 'string') usage = parseOrcaClaudeUsage(await orcaRateLimits(), a.id) ?? usage
             if (usage === 'error' && lastGood[a.id]) [usage, stale] = [lastGood[a.id], true]
             else if (typeof usage !== 'string') lastGood[a.id] = usage
             return { id: a.id, label: a.label, usage }
           })
         ),
         fetchCodexUsage(),
-        fetchAntigravityUsage()
+        fetchAntigravityUsage(orcaRateLimits)
       ])
 
       let codex = codexRaw
@@ -294,7 +337,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         antigravity = [{ id: 'antigravity', label: 'Antigravity', usage: agyRaw }]
       }
 
-      await orca.storage.set('lastUsage', lastGood)
+      await orca.storage.set('lastUsage', toJson(lastGood))
       const snapshot: Snapshot = {
         at: Date.now(),
         stale,
@@ -302,7 +345,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         codex: [{ id: 'codex', label: 'Codex', usage: codex }],
         antigravity
       }
-      await orca.storage.set('usageSnapshot', snapshot)
+      await orca.storage.set('usageSnapshot', toJson(snapshot))
     } catch (e) {
       orca.log(`usage update failed: ${e}`)
     } finally {

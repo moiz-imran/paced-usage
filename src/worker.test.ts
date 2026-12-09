@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { codexWindow, keychainService, parseAntigravityUsage, parseOrcaAntigravity, refreshIntervalMs } from './worker'
+import { codexWindow, keychainService, parseAntigravityUsage, parseOrcaAntigravity, parseOrcaClaudeUsage, refreshIntervalMs } from './worker'
 import { left, paceLeft, pool } from './usage-math'
 
 test('pace and pool match the design numbers', () => {
@@ -94,4 +94,25 @@ test('refreshIntervalMs enforces manual, minimum, and default intervals', () => 
   assert.equal(refreshIntervalMs(15), 15 * 60_000)
   assert.equal(refreshIntervalMs(undefined), 5 * 60_000)
   assert.equal(refreshIntervalMs('bad'), 5 * 60_000)
+})
+
+test('Orca Claude usage falls back per account', () => {
+  const ok = (used: number) => ({ status: 'ok', session: { usedPercent: used, resetsAt: 0 }, weekly: { usedPercent: 10 } })
+  const rl = {
+    claude: { ...ok(46), usageMetadata: { authProvenance: 'profile:abc', readingAccount: { accountId: 'abc' } } },
+    inactiveClaudeAccounts: [
+      { accountId: 'claude-system-default', rateLimits: ok(20) },
+      { accountId: 'dead', rateLimits: { status: 'error' } }
+    ]
+  }
+  assert.deepEqual(parseOrcaClaudeUsage(rl, 'abc'), {
+    fiveHour: { utilization: 46, resets_at: new Date(0).toISOString() },
+    sevenDay: { utilization: 10, resets_at: undefined }
+  })
+  assert.equal((parseOrcaClaudeUsage(rl, 'system') as { fiveHour: { utilization: number } }).fiveHour.utilization, 20)
+  assert.equal(parseOrcaClaudeUsage(rl, 'dead'), null)
+  assert.equal(parseOrcaClaudeUsage(rl, 'missing'), null)
+  // The system sign-in is active: Orca reports no account id, only a system provenance.
+  const sys = { claude: { ...ok(5), usageMetadata: { authProvenance: 'system', readingAccount: { accountId: null } } } }
+  assert.equal((parseOrcaClaudeUsage(sys, 'system') as { fiveHour: { utilization: number } }).fiveHour.utilization, 5)
 })
